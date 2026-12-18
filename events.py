@@ -15,7 +15,7 @@ def order(text):
     match=re.search(r'(\d+)(?:\+(\d+))?′',text)
     return (int(match[1]),int(match[2] or 0)) if match else (999,0)
 
-def collect(data,ids):
+def collect(data,ids,scorers=None):
     goals=[[],[]]
     cards=[{},{}]
     cancelled=set()
@@ -56,7 +56,10 @@ def collect(data,ids):
             if event_id in seen: continue
             seen.add(event_id)
             tag=' (OG)' if 'own' in category else ' (P)' if 'penalty' in category else ''
-            goals[side].append(name+tag+'   '+clock)
+            line=name+tag+'   '+clock
+            goals[side].append(line)
+            if scorers is not None:
+                scorers.setdefault((side,line),[]).append((who,name,clock,tag))
         except (ValueError,TypeError,AttributeError,KeyError,IndexError):
             continue
     reds=[[],[]]
@@ -92,11 +95,27 @@ def wrap(value,width=480):
         value=value[end:].lstrip()
     return lines
 
+def grouped(m,i):
+    # Count raw goals first. Group only at display time, independently per side.
+    groups={}
+    offsets={}
+    for line in m['goals'][i]:
+        key=(i,line)
+        index=offsets.get(key,0)
+        offsets[key]=index+1
+        items=m.get('scorers',{}).get(key,[])
+        if index>=len(items):
+            groups[('raw',len(groups))]=(line,[])
+            continue
+        who,name,clock,tag=items[index]
+        groups.setdefault(who,(name,[]))[1].append(clock+tag)
+    return [name+' '+', '.join(times) if times else name for name,times in groups.values()]
+
 def columns(m):
     result=[]
     for i in range(2):
         lines=[]
-        entries=[(s,0) for s in m['goals'][i]]
+        entries=[(s,0) for s in grouped(m,i)]
         entries.extend((s,2 if second else 1) for s,second in m.get('reds',[[],[]])[i])
         for s,kind in entries:
             for n,(line,size) in enumerate(wrap(s)):

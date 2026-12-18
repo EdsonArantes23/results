@@ -114,7 +114,7 @@ def interval(games,now):
     return 1800
 
 def details(m):
-    m.update(incomplete=False,reds=[[],[]],goals=[[],[]],competition=m.get('league_meta',{}),label='FULL-TIME',penalty_score=None,ready=True)
+    m.update(scorers={},incomplete=False,reds=[[],[]],goals=[[],[]],competition=m.get('league_meta',{}),label='FULL-TIME',penalty_score=None,ready=True)
     try:
         d=espn(m['slug']+'/summary?event='+m['id'])
         h=d['header']
@@ -148,7 +148,7 @@ def details(m):
                 if team.get(k): m['teams'][idx][k]=team[k]
             if x.get('shootoutScore') is not None:
                 m['pens'][idx]=x['shootoutScore']
-        m['goals'],m['reds']=events.collect(d,m['ids'])
+        m['goals'],m['reds']=events.collect(d,m['ids'],m['scorers'])
     except Exception as err:
         m['incomplete']=True
         log('Limited summary %s: %s',m['id'],type(err).__name__)
@@ -198,6 +198,74 @@ def fetch_logo(url):
         try: return Image.open(path).convert('RGBA')
         except OSError: path.unlink(missing_ok=True)
 
+def contrast_badge(image,size):
+    if image is None:
+        return None
+    a=image.convert('RGBA')
+    if not a.getchannel('A').getbbox():
+        return None
+    a.thumbnail((size,size),Image.Resampling.LANCZOS)
+    mask=a.getchannel('A').point(lambda alpha: 255 if alpha>150 else 0)
+    hist=a.convert('L').histogram(mask)
+    if not sum(hist):
+        return None
+    dark=sum(hist[:85])/sum(hist)
+    if dark>=0.5:
+        rim=Image.new('RGBA',(a.width+6,a.height+6),'white')
+        alpha=Image.new('L',rim.size)
+        alpha.paste(a.getchannel('A'),(3,3))
+        rim.putalpha(alpha.filter(ImageFilter.MaxFilter(5)).filter(ImageFilter.GaussianBlur(.55)))
+        rim.alpha_composite(a,(3,3))
+        return rim
+    return a
+
+def caption(m):
+    names=[team['displayName'] for team in m['teams']]
+    score=f"{names[0]} {m['score'][0]}–{m['score'][1]} {names[1]}"
+    date=m['date'].astimezone(ZoneInfo('Europe/London')).strftime('%d %b %Y')
+    title=[score, f"🏆 {m['league']} · {m['label']}"]
+    if m.get('penalty_score'):
+        a,b=m['penalty_score']
+        title.append(f"{names[int(a<b)]} win {max(a,b)}–{min(a,b)} on penalties.")
+    title.append(' · '.join(filter(None,[date,m.get('venue')])))
+    sections=[]
+    for i,name in enumerate(names):
+        lines=['⚽ '+s for s in events.grouped(m,i)]
+        lines.extend(('🟨🟥 ' if second else '🟥 ')+events.clean(s)
+                     for s,second in m.get('reds',[[],[]])[i])
+        if lines:
+            sections.append([name]+lines)
+    if sum(m['score']) and not any(m['goals']):
+        title.append('Scorer details unavailable.')
+    def format_text(header,blocks):
+        return '\n\n'.join('\n'.join(block) for block in [header]+blocks)
+    def fits(text):
+        return len(text.encode('utf-16-le'))<=2048
+    full=format_text(title,sections)
+    if fits(full): return full
+    title=[line for line in title if not line.startswith(date)]
+    full=format_text(title,sections)
+    if fits(full): return full
+    # Keep whole lines from both teams, with dismissals first if space is tight.
+    note='Full event list on the image.'
+    blocks=[[s[0]] for s in sections]
+    for s in sections:
+        s[1:]=sorted(s[1:],key=lambda line:line.startswith('⚽'))
+    for j in range(1,max(map(len,sections),default=1)):
+        for i,s in enumerate(sections):
+            if j<len(s):
+                blocks[i].append(s[j])
+                if not fits(format_text(title,blocks+[[note]])):
+                    blocks[i].pop()
+    text=format_text(title,[s for s in blocks if len(s)>1]+[[note]])
+    return text if fits(text) else score[:450]
+
+def preview(m):
+    m=details(m)
+    if not m.get('ready',True):
+        return tg('sendMessage',chat_id=OWNER,text='ESPN ещё не подтвердил все данные матча.')
+    return tg('sendPhoto',card(m),chat_id=OWNER,caption=caption(m))
+
 def card(m):
     cols=events.columns(m)
     rows=max(map(len,cols))
@@ -222,7 +290,7 @@ def card(m):
         while dr.textlength(v,f)>width: v=v[:-2]+'…'
         dr.text((x,y),v,font=f,anchor='mm',fill=color)
     def badge(obj,x,y,size):
-        a=logo(obj)
+        a=contrast_badge(logo(obj),size)
         if a is None: return False
         a.thumbnail((size,size),Image.Resampling.LANCZOS)
         im.paste(a,(x-a.width//2,y-a.height//2),a)
@@ -347,7 +415,7 @@ class Bot:
         photo=card(m)
         if not self.db.execute("INSERT OR IGNORE INTO games VALUES (?,'pending')",(id,)).rowcount: return
         try:
-            msg=tg('sendPhoto',photo,chat_id=CHAT,message_thread_id=self.get('topic'))
+            msg=tg('sendPhoto',photo,chat_id=CHAT,message_thread_id=self.get('topic'),caption=caption(m))
         except Rejected:
             self.db.execute('DELETE FROM games WHERE id=?',(id,))
             raise
@@ -410,7 +478,7 @@ class Bot:
                 return
             if re.fullmatch(r'test:\d+',data):
                 m=next((m for m in results() if m['id']==data[5:]),None)
-                if m: tg('sendPhoto',card(details(m)),chat_id=OWNER,caption='TEST | ESPN ID '+m['id'])
+                if m: preview(m)
                 else: tg('sendMessage',chat_id=OWNER,text='Матч больше не доступен в списке ESPN.')
             return
         msg=u.get('message',{})
@@ -454,14 +522,14 @@ class Bot:
                     tg('sendMessage',chat_id=OWNER,text='Выберите завершённый матч. Только личный тест.',reply_markup=json.dumps({'inline_keyboard':buttons}))
                 elif len(args)==2 and args[1].isdigit() and 1<=int(args[1])<=10:
                     for m in games[:int(args[1])]:
-                        tg('sendPhoto',card(details(m)),chat_id=OWNER,caption='TEST | ESPN ID '+m['id'])
+                        preview(m)
                 else: tg('sendMessage',chat_id=OWNER,text='/test или /test 1–10')
             elif cmd in ('/next','/fixtures'):
                 games=fixtures()
                 tg('sendMessage',chat_id=OWNER,text='\n\n'.join(map(fixture_text,games[:1 if cmd=='/next' else 5])) or 'Нет доступных предстоящих матчей ESPN.')
             elif cmd=='/preview':
                 m=results()[-1]
-                tg('sendPhoto',card(details(m)),chat_id=OWNER,caption='Пример. ESPN ID '+m['id'])
+                preview(m)
             elif cmd=='/retry' and len(args)==2 and self.status(args[1])=='pending':
                 m=next((m for m in results() if m['id']==args[1]),None)
                 if m and self.get('topic') and self.get('chat')==CHAT:
@@ -471,7 +539,7 @@ class Bot:
                 try: upcoming=fixture_text(fixtures()[0])
                 except Exception: upcoming='Расписание пока недоступно'
                 pending=', '.join(x[0] for x in self.db.execute("SELECT id FROM games WHERE status='pending'"))
-                tg('sendMessage',chat_id=OWNER,text=f"BLUECORE | Results 1.5\nГруппа: {CHAT}\n/topic — выбрать тему\nТема: {self.get('topic') or 'не привязана'}\nПроверить вручную: {pending or 'нет'}\n/preview — последняя игра\n/test — архив\n/next — ближайший матч\n/fixtures — расписание\nСледующий: {upcoming}\nПоследняя проверка: {datetime.fromtimestamp(self.get('checked'),ZoneInfo('Europe/London')).isoformat(timespec='minutes') if self.get('checked') else 'ещё не было'}\nВ теме результатов: /bind@{username}")
+                tg('sendMessage',chat_id=OWNER,text=f"BLUECORE | Results 1.7\nГруппа: {CHAT}\n/topic — выбрать тему\nТема: {self.get('topic') or 'не привязана'}\nПроверить вручную: {pending or 'нет'}\n/preview — последняя игра\n/test — архив\n/next — ближайший матч\n/fixtures — расписание\nСледующий: {upcoming}\nПоследняя проверка: {datetime.fromtimestamp(self.get('checked'),ZoneInfo('Europe/London')).isoformat(timespec='minutes') if self.get('checked') else 'ещё не было'}\nВ теме результатов: /bind@{username}")
             elif cmd=='/ack' and len(args)==2:
                 cur=self.db.execute("UPDATE games SET status='confirmed' WHERE id=? AND status='pending'",(args[1],))
                 tg('sendMessage',chat_id=OWNER,text='Получение подтверждено.' if cur.rowcount else 'Нет такого ожидающего матча.')
