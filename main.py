@@ -1,5 +1,5 @@
 """BLUECORE | Match Results. Single worker, separate token."""
-import json
+import json, secrets
 import events
 import os, io, sqlite3, time, sys, logging, hashlib, re
 from datetime import datetime
@@ -286,6 +286,33 @@ def tg(method,photo=None,**fields):
         raise RuntimeError('Telegram server error')
     return data['result']
 
+def topic_number(value):
+    from urllib.parse import urlsplit, parse_qs
+    if not value.isascii() or not value.isdigit():
+        url=urlsplit(value if '://' in value else 'https://'+value)
+        if url.scheme!='https' or url.hostname!='t.me':
+            raise ValueError('Нужна ссылка t.me на сообщение в теме.')
+        parts=url.path.strip('/').split('/')
+        if parts[0]=='c':
+            if len(parts)<3 or '-100'+parts[1]!=str(CHAT):
+                raise ValueError('Ссылка из другой группы. Проверь CHAT_ID.')
+            parts=parts[2:]
+        else:
+            group=tg('getChat',chat_id=CHAT)
+            if group.get('id')!=CHAT or parts[0].lower()!=str(group.get('username','')).lower():
+                raise ValueError('Ссылка из другой группы. Проверь CHAT_ID.')
+            parts=parts[1:]
+        query=parse_qs(url.query)
+        if 'comment' in query or len(parts) not in (1,2) or not all(re.fullmatch('[0-9]+',v) for v in parts):
+            raise ValueError('Нужна ссылка на сообщение в теме.')
+        values=query.get('thread',[])+([parts[0]] if len(parts)==2 else [])
+        if len(set(values))!=1:
+            raise ValueError('В ссылке нет однозначного ID темы. Пришли /topic и номер темы или используй /bind внутри темы.')
+        value=values[0]
+    if not re.fullmatch('[0-9]{1,10}',value) or not 1<int(value)<2**31:
+        raise ValueError('Нужен ID отдельной темы от 2. General исключён.')
+    return int(value)
+
 class Bot:
     def __init__(self,path):
         self.db=sqlite3.connect(path,isolation_level=None)
@@ -334,18 +361,67 @@ class Bot:
         for m in results():
             if m['date'].timestamp()>=max(self.get('start')-6*3600,time.time()-3*86400):
                 self.publish(m)
+    def bind(self,topic):
+        if self.get('topic')!=topic or self.get('chat')!=CHAT:
+            try:
+                games=results()
+            except Exception:
+                tg('sendMessage',chat_id=OWNER,text='ESPN не вернул архив. Привязка не изменена, повтори позже.')
+                return
+            self.db.execute('BEGIN IMMEDIATE')
+            try:
+                self.db.executemany("INSERT OR IGNORE INTO games VALUES (?,'history')",[(m['id'],) for m in games])
+                self.put('start',int(time.time()))
+                self.put('chat',CHAT)
+                self.put('topic',topic)
+                self.db.execute('COMMIT')
+            except Exception:
+                self.db.execute('ROLLBACK')
+                raise
+        self.put('nonce',0)
+        log('Bound topic %s',topic)
+        tg('sendMessage',chat_id=OWNER,text=f'✅ Сохранено. Группа {CHAT}, тема {topic}. Архив не публикую. /status')
+
+    def request_topic(self,topic):
+        nonce=secrets.randbits(52)+1
+        self.put('nonce',nonce)
+        self.put('proposal',topic)
+        self.put('proposal_chat',CHAT)
+        self.put('expires',int(time.time())+600)
+        buttons=[[{'text':'✅ Привязать','callback_data':f'bind:{nonce}'},
+                  {'text':'Отмена','callback_data':f'cancel:{nonce}'}]]
+        tg('sendMessage',chat_id=OWNER,text=f'Направлять результаты в группу {CHAT}, тема {topic}? Проверь номер. Доступ к публикации не проверялся. Кнопки действуют 10 минут.',reply_markup=json.dumps({'inline_keyboard':buttons}))
+
     def handle(self,u,username):
         cb=u.get('callback_query')
         if cb:
             if cb.get('from',{}).get('id')!=OWNER or cb.get('message',{}).get('chat',{}).get('id')!=OWNER: return
             tg('answerCallbackQuery',callback_query_id=cb['id'])
             data=cb.get('data','')
+            if re.fullmatch(r'(bind|cancel):[0-9]+',data):
+                nonce=self.get('nonce')
+                if self.get('proposal_chat')!=CHAT or not nonce or str(nonce)!=data.split(':')[1] or time.time()>self.get('expires'):
+                    tg('sendMessage',chat_id=OWNER,text='Запрос устарел. Повтори /topic.')
+                elif data.startswith('cancel'):
+                    self.put('nonce',0)
+                    tg('sendMessage',chat_id=OWNER,text='Отменено.')
+                else:
+                    self.bind(self.get('proposal'))
+                return
             if re.fullmatch(r'test:\d+',data):
                 m=next((m for m in results() if m['id']==data[5:]),None)
                 if m: tg('sendPhoto',card(details(m)),chat_id=OWNER,caption='TEST | ESPN ID '+m['id'])
                 else: tg('sendMessage',chat_id=OWNER,text='Матч больше не доступен в списке ESPN.')
             return
         msg=u.get('message',{})
+        sender=msg.get('sender_chat') or {}
+        if sender:
+            if (sender.get('id')==CHAT and msg.get('chat',{}).get('id')==CHAT
+                and msg.get('text','').strip().lower() in ('/bind','/bind@'+username.lower())
+                and msg.get('is_topic_message') and msg.get('message_thread_id',0)>1
+                and time.time()-msg.get('date',time.time())<=600):
+                self.request_topic(msg['message_thread_id'])
+            return
         if msg.get('from',{}).get('id')!=OWNER: return
         if time.time()-msg.get('date',time.time())>600: return
         args=msg.get('text','').split()
@@ -353,18 +429,23 @@ class Bot:
         cmd,_,target=args[0].partition('@')
         if target and target.lower()!=username.lower(): return
         chat=msg['chat']['id']
-        if chat==CHAT and cmd=='/bind' and msg.get('is_topic_message') and msg.get('message_thread_id',0)>1:
-            topic=msg['message_thread_id']
-            games=results()
-            now=int(time.time())
-            if self.get('topic')!=topic or self.get('chat')!=CHAT:
-                self.db.executemany("INSERT OR IGNORE INTO games VALUES (?,'history')",[(m['id'],) for m in games])
-                self.put('start',now)
-                self.put('chat',CHAT)
-                self.put('topic',topic)
-            log('Bound topic %s. No backfill.',topic)
-            try: tg('sendMessage',chat_id=OWNER,text=f'Привязана тема {topic}. Архив не публикую. /preview')
-            except Rejected: pass
+        if chat==OWNER and cmd in ('/topic','/bind'):
+            if len(args)!=2:
+                tg('sendMessage',chat_id=OWNER,text='Скопируй ссылку на сообщение внутри Match Results и пришли /topic ССЫЛКА или /topic НОМЕР_ТЕМЫ.')
+                return
+            try:
+                topic=topic_number(args[1])
+            except (ValueError,Rejected) as err:
+                tg('sendMessage',chat_id=OWNER,text=str(err))
+                return
+            self.request_topic(topic)
+        elif cmd=='/bind':
+            if chat!=CHAT:
+                tg('sendMessage',chat_id=OWNER,text=f'Группа {chat} отличается от CHAT_ID {CHAT}.')
+            elif not msg.get('is_topic_message') or msg.get('message_thread_id',0)<=1:
+                tg('sendMessage',chat_id=OWNER,text='Команда пришла без отдельной темы. Используй /topic в личке.')
+            else:
+                self.bind(msg['message_thread_id'])
         elif chat==OWNER:
             if cmd=='/test':
                 games=list(reversed(results()))
@@ -390,11 +471,12 @@ class Bot:
                 try: upcoming=fixture_text(fixtures()[0])
                 except Exception: upcoming='Расписание пока недоступно'
                 pending=', '.join(x[0] for x in self.db.execute("SELECT id FROM games WHERE status='pending'"))
-                tg('sendMessage',chat_id=OWNER,text=f"BLUECORE | Results\nТема: {self.get('topic') or 'не привязана'}\nПроверить вручную: {pending or 'нет'}\n/preview — последняя игра\n/test — архив\n/next — ближайший матч\n/fixtures — расписание\nСледующий: {upcoming}\nПоследняя проверка: {datetime.fromtimestamp(self.get('checked'),ZoneInfo('Europe/London')).isoformat(timespec='minutes') if self.get('checked') else 'ещё не было'}\nВ теме результатов: /bind@{username}")
+                tg('sendMessage',chat_id=OWNER,text=f"BLUECORE | Results 1.5\nГруппа: {CHAT}\n/topic — выбрать тему\nТема: {self.get('topic') or 'не привязана'}\nПроверить вручную: {pending or 'нет'}\n/preview — последняя игра\n/test — архив\n/next — ближайший матч\n/fixtures — расписание\nСледующий: {upcoming}\nПоследняя проверка: {datetime.fromtimestamp(self.get('checked'),ZoneInfo('Europe/London')).isoformat(timespec='minutes') if self.get('checked') else 'ещё не было'}\nВ теме результатов: /bind@{username}")
             elif cmd=='/ack' and len(args)==2:
                 cur=self.db.execute("UPDATE games SET status='confirmed' WHERE id=? AND status='pending'",(args[1],))
                 tg('sendMessage',chat_id=OWNER,text='Получение подтверждено.' if cur.rowcount else 'Нет такого ожидающего матча.')
             elif cmd=='/unbind':
+                self.put('nonce',0)
                 self.put('topic',0)
                 tg('sendMessage',chat_id=OWNER,text='Публикации остановлены.')
 
@@ -431,7 +513,9 @@ def run():
                 due=time.monotonic()+delay
             for u in tg('getUpdates',offset=bot.get('offset'),timeout=20,allowed_updates='["message","callback_query"]'):
                 bot.put('offset',u['update_id']+1)
-                try: bot.handle(u,username)
+                try:
+                    bot.handle(u,username)
+                    if bot.get('start')>=time.time()-30: due=0
                 except Exception as err:
                     report(err)
                     try: tg('sendMessage',chat_id=OWNER,text='Ошибка команды. Проверьте логи и /status.')
