@@ -1,8 +1,9 @@
 """BLUECORE | Match Results. Single worker, separate token."""
 import json, secrets
-import events
+from concurrent.futures import ThreadPoolExecutor
+import events, chelsea
 import os, io, sqlite3, time, sys, logging, hashlib, re
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 from urllib.parse import urlparse
@@ -20,10 +21,13 @@ logging.basicConfig(level=logging.INFO,format='%(asctime)s %(message)s')
 log = logging.info
 
 def espn(path):
-    r = requests.get(BASE+path, timeout=(6,15))
-    r.raise_for_status()
-    return r.json()
-
+    try:
+        r=requests.get(BASE+path,timeout=(2.5,4))
+        r.raise_for_status()
+        return r.json()
+    except (requests.RequestException,ValueError) as err:
+        report(err,'ESPN '+path)
+        raise
 def number(x):
     if isinstance(x,dict):
         x=x.get('value',x.get('displayValue'))
@@ -39,7 +43,7 @@ def parse(e):
     if s.get('completed') is not True or s.get('state')!='post':
         return
     detail=str(s.get('shortDetail','')).upper()
-    kind=s['name'].upper()
+    kind=str(s.get('name') or '').upper()
     if not (kind in ('STATUS_FULL_TIME','STATUS_FINAL','STATUS_FINAL_AET','STATUS_FINAL_PEN','STATUS_END_SHOOTOUT','STATUS_FULL_TIME_PEN','STATUS_FULL_TIME_AET') or detail in ('FT','AET','PEN','FT-PENS','FT-PEN','FT-AET')):
         return
     sides={x['homeAway']:x for x in c['competitors']}
@@ -49,23 +53,52 @@ def parse(e):
         return
     league=e.get('league') or {}
     if not isinstance(league,dict): league={}
-    return dict(id=str(e['id']),date=datetime.fromisoformat(e['date'].replace('Z','+00:00')),
-        teams=[x['team'] for x in teams],ids=ids,score=[number(x['score']) for x in teams],
+    return dict(id=str(e['id']),date=datetime.fromtimestamp(row['ts'],timezone.utc),
+        teams=[dict(x['team'],displayName=x['team'].get('displayName') or x['team']['name']) for x in teams],ids=ids,score=[number(x['score']) for x in teams],
         pens=[x.get('shootoutScore') for x in teams],venue=(c.get('venue') or {}).get('fullName',''),
         league=league.get('shortName') or league.get('name') or row['competition'],slug=row['league'],
         league_meta=league,status=kind+' '+detail+' '+s.get('description','').upper(),period=c['status'].get('period',2))
 
 def results():
-    events=espn('all/teams/363/schedule?fixture=false&limit=200')['events']
+    now=datetime.now(timezone.utc)
+    dates=now.strftime('%Y%m%d')
     out={}
-    for e in events:
+    feeds=[('all/teams/363/schedule?fixture=false&limit=200',''),
+           ('eng.1/teams/363/schedule?fixture=false&limit=200','eng.1'),
+           ('eng.1/scoreboard?dates='+dates,'eng.1')]
+    with ThreadPoolExecutor(max_workers=3) as workers:
+        calls=[workers.submit(espn,path) for path,hint in feeds]
+    for (path,hint),call in zip(feeds,calls):
         try:
-            m=parse(e)
-            if m: out[m['id']]=m
-        except (KeyError,ValueError,TypeError,IndexError):
-            log('Incomplete ESPN event %s',e.get('id'))
-    if not out:
-        raise ValueError('No completed Chelsea games')
+            entries=call.result()['events']
+            if not isinstance(entries,list): raise ValueError('events missing')
+        except (requests.RequestException,KeyError,ValueError,TypeError) as err:
+            report(err,'Results '+path)
+            continue
+        count=0
+        for e in entries:
+            if not isinstance(e,dict): continue
+            try:
+                c=dict(e['competitions'][0])
+                if not c.get('status'): c['status']=e.get('status')
+                if len(e['competitions'])!=1: continue
+                e=dict(e,competitions=[c])
+                row=cal.fixture(e,hint)
+                if not row or row['status']!='post': continue
+                if hint:
+                    if row['league']!=hint: continue
+                    e=dict(e,league={'slug':hint,'name':cal.LEAGUES[hint]})
+                m=parse(e)
+                if not m:
+                    if row['ts'] and row['ts']>time.time()-7*86400:
+                        log('Skipped final id=%s league=%s status=%s',row['mid'],row['league'],c.get('status'))
+                    continue
+                count+=1
+                out.setdefault(m['id'],m)
+            except (KeyError,ValueError,TypeError,IndexError,AttributeError,OverflowError) as err:
+                log('Incomplete ESPN event %s: %s',e.get('id'),type(err).__name__)
+        log('Results %s: %s finals',path.split('?')[0],count)
+    if not out: raise ValueError('No confirmed Chelsea results')
     return sorted(out.values(),key=lambda x:x['date'])
 
 def calendar_events():
@@ -77,7 +110,9 @@ def calendar_events():
     except (requests.RequestException,ValueError,KeyError,TypeError):
         log('Main calendar unavailable; checking individual competitions')
     out={}; ok=0
+    deadline=time.monotonic()+20
     for league in cal.LEAGUES:
+        if time.monotonic()>deadline: break
         try:
             data=espn(league+'/teams/363/schedule?fixture=true&limit=200')
             rows=cal.parse(data,league); ok+=1
@@ -114,11 +149,23 @@ def interval(games,now):
     return 1800
 
 def details(m):
+    if m.get('official'): return m
+    backup=m.get('backup')
+    result=espn_details(m)
+    if backup and (result.get('incomplete') or not result.get('ready')):
+        if backup['score']==result['score'] and not backup['incomplete']:
+            return dict(backup,id=m['id'],competition=m.get('league_meta',{}))
+    if backup:
+        for i in range(2):
+            if not result['reds'][i]: result['reds'][i]=backup['reds'][i]
+    return result
+
+def espn_details(m):
     m.update(scorers={},incomplete=False,reds=[[],[]],goals=[[],[]],competition=m.get('league_meta',{}),label='FULL-TIME',penalty_score=None,ready=True)
     try:
-        d=espn(m['slug']+'/summary?event='+m['id'])
+        d=espn(m['slug']+'/summary?event='+m.get('espn_id',m['id']))
         h=d['header']
-        if str(h['id'])!=m['id']:
+        if str(h['id'])!=m.get('espn_id',m['id']):
             m['ready']=False
             return m
         sides=h['competitions'][0]['competitors']
@@ -181,12 +228,12 @@ def logo(team):
     return None
 
 def fetch_logo(url):
-    if not url or urlparse(url).hostname!='a.espncdn.com' or not url.startswith('https://'):
+    if not url or urlparse(url).hostname not in ('a.espncdn.com','img.chelseafc.com','clublogos.stadion.io') or not url.startswith('https://'):
         return
     path=DATA/(hashlib.sha256(url.encode()).hexdigest()+'.png')
     try:
         if not path.exists() or time.time()-path.stat().st_mtime>2592000:
-            r=requests.get(url,timeout=(6,14))
+            r=requests.get(url,timeout=(2,3),allow_redirects=False)
             r.raise_for_status()
             im=Image.open(io.BytesIO(r.content))
             im.load()
@@ -290,7 +337,7 @@ def card(m):
         while dr.textlength(v,f)>width: v=v[:-2]+'…'
         dr.text((x,y),v,font=f,anchor='mm',fill=color)
     def badge(obj,x,y,size):
-        a=contrast_badge(logo(obj),size)
+        a=contrast_badge(obj,size)
         if a is None: return False
         a.thumbnail((size,size),Image.Resampling.LANCZOS)
         im.paste(a,(x-a.width//2,y-a.height//2),a)
@@ -312,9 +359,11 @@ def card(m):
         txt(600,406,'PEN  %s - %s'%tuple(m['penalty_score']),43,245,blue,True)
     else:
         txt(600,347,'%s - %s'%tuple(m['score']),139,282,'white',True)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        badges=list(pool.map(logo,m['teams']))
     for j,x in enumerate([238,962]):
         team=m['teams'][j]
-        if not badge(team,x,309,144):
+        if not badge(badges[j],x,309,144):
             txt(x,307,team.get('abbreviation','FC'),76,232,blue)
         txt(x,419,team['displayName'].upper(),47,347,'white',True)
     events.render(dr,cols)
@@ -346,12 +395,16 @@ class Rejected(Exception):
 
 def tg(method,photo=None,**fields):
     files={'photo':('BLUECORE.jpg',photo,'image/jpeg')} if photo else None
-    r=requests.post(f'https://api.telegram.org/bot{TOKEN}/{method}',data=fields,files=files,timeout=(7,45))
-    data=r.json()
+    try:
+        r=requests.post(f'https://api.telegram.org/bot{TOKEN}/{method}',data=fields,files=files,timeout=(3,fields['timeout']+3) if method=='getUpdates' else (7,45))
+        data=r.json()
+    except Exception as err:
+        report(err,'Telegram '+method)
+        raise
     if not data.get('ok'):
         if 400<=data.get('error_code',0)<500:
             raise Rejected(data.get('description','Telegram rejected request'))
-        raise RuntimeError('Telegram server error')
+        raise RuntimeError(f'Telegram {method} HTTP {r.status_code}')
     return data['result']
 
 def topic_number(value):
@@ -386,6 +439,47 @@ class Bot:
         self.db=sqlite3.connect(path,isolation_level=None)
         self.db.execute('CREATE TABLE IF NOT EXISTS state(k TEXT PRIMARY KEY,v TEXT)')
         self.db.execute('CREATE TABLE IF NOT EXISTS games(id TEXT PRIMARY KEY,status TEXT)')
+        self.club=chelsea.Source(self.db)
+        self.db.execute('CREATE TABLE IF NOT EXISTS match_ids(day TEXT PRIMARY KEY, game TEXT UNIQUE)')
+        if not self.get('upgrade19'): self.put('upgrade19',int(time.time()))
+        self.source='—'
+    def combined(self):
+        # SQLite remains on the owning thread. Only network reads run in parallel.
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            task=pool.submit(results)
+            try: official=self.club.recent()
+            except Exception as err:
+                report(err,'Chelsea');official=[]
+        try: primary=task.result()
+        except Exception as err:
+            report(err,'ESPN results');primary=[]
+        games={}
+        for m in primary+official:
+            day=chelsea.key(m['date'])
+            original=m['id']
+            if m.get('club_id')=='7De8xGXpuVZY8CT1LKHCGV' and day=='C20261221':
+                original='401879202'  # verified matching ESPN fixture in v1.8
+            if not m.get('official'): m['espn_id']=original
+            self.db.execute('INSERT OR IGNORE INTO match_ids VALUES(?,?)',(day,original))
+            saved=self.db.execute('SELECT game FROM match_ids WHERE day=?',(day,)).fetchone()
+            m['id']=saved[0] if saved else original
+            if original!=m['id'] and self.status(original) and not self.status(m['id']):
+                self.db.execute('INSERT OR IGNORE INTO games VALUES(?,?)',(m['id'],self.status(original)))
+            if m.get('official') and day in games:
+                other=games[day]
+                if (other['score']==m['score'] and abs((other['date']-m['date']).total_seconds())<10800
+                    and other['ids'].index('363')==next(i for i,t in enumerate(m['teams']) if t['displayName'] in ('Chelsea','Chelsea FC'))):
+                    other['backup']=m
+                else: log('Chelsea and ESPN differ for %s; keeping ESPN',day)
+                continue
+            games[day]=m
+        if not games:
+            self.source='нет данных'
+            raise ValueError('No confirmed finals from ESPN or Chelsea')
+        ordered=sorted(games.values(),key=lambda m:m['date'])
+        self.source='Chelsea Official' if ordered[-1].get('official') else 'ESPN'
+        log('Latest final source=%s, Chelsea=%s',self.source,self.club.state)
+        return ordered
     def get(self,k):
         r=self.db.execute('SELECT v FROM state WHERE k=?',(k,)).fetchone()
         return int(r[0]) if r else 0
@@ -394,47 +488,148 @@ class Bot:
     def status(self,id):
         row=self.db.execute('SELECT status FROM games WHERE id=?',(id,)).fetchone()
         return row[0] if row else ''
-    def publish(self,m):
+    def publish(self,m,manual=False):
         if not self.get('topic') or self.get('chat')!=CHAT: return
         id=m['id']
-        if self.status(id): return
+        previous=self.status(id)
+        if previous and not (manual and previous in ('history','pending')): return
+        if not manual and self.get('delay_'+id)>time.time(): return
+        key_ft='first_ft_'+id
+        if not self.get(key_ft):
+            self.put(key_ft,int(time.time()))
+            log('First final observed id=%s at=%s',id,self.get(key_ft))
         m=details(m)
         now=int(time.time())
         if m['incomplete']:
             key='summary_wait_'+id
             if not self.get(key):
-                self.put(key,now)
-            if now-self.get(key)<300:
-                self.put('fast_until',now+180)
+                self.put(key,self.get(key_ft))
+            if not manual and now-self.get(key)<60:
+                self.put('urgent_until',now+90)
                 log('Waiting for event list: %s',id)
                 return
         if not m.get('ready',True):
-            self.put('fast_until',now+180)
+            self.put('urgent_until',now+90)
             log('Waiting for consistent final data: %s',id)
             return
         photo=card(m)
-        if not self.db.execute("INSERT OR IGNORE INTO games VALUES (?,'pending')",(id,)).rowcount: return
+        text=caption(m)
+        if previous:
+            if not self.db.execute("UPDATE games SET status='pending' WHERE id=? AND status=?",(id,previous)).rowcount: return
+        elif not self.db.execute("INSERT OR IGNORE INTO games VALUES (?,'pending')",(id,)).rowcount: return
         try:
-            msg=tg('sendPhoto',photo,chat_id=CHAT,message_thread_id=self.get('topic'),caption=caption(m))
-        except Rejected:
-            self.db.execute('DELETE FROM games WHERE id=?',(id,))
+            msg=tg('sendPhoto',photo,chat_id=CHAT,message_thread_id=self.get('topic'),caption=text)
+        except (Rejected,requests.ConnectTimeout):
+            if previous: self.db.execute('UPDATE games SET status=? WHERE id=?',(previous,id))
+            else: self.db.execute('DELETE FROM games WHERE id=?',(id,))
+            self.put('delay_'+id,now+120)
             raise
         except Exception:
+            self.put('alert_'+id,0)
             log('UNCERTAIN %s: check topic and use /retry %s only if absent',id,id)
             raise
         self.db.execute('UPDATE games SET status=? WHERE id=?',('sent:'+str(msg['message_id']),id))
-        log('Sent %s',id)
+        elapsed=max(0,int(time.time())-self.get(key_ft))
+        self.put('last_lag',elapsed)
+        self.put('last_delivery',int(time.time()))
+        self.put('urgent_until',0)
+        log('Sent %s source=%s first_final_to_telegram=%ss',id,'Chelsea' if m.get('official') else 'ESPN',elapsed)
+        return True
     def tick(self):
         if self.get('chat')!=CHAT or not self.get('topic'): return
-        for m in results():
-            if m['date'].timestamp()>=max(self.get('start')-6*3600,time.time()-3*86400):
-                self.publish(m)
+        for (mid,) in self.db.execute("SELECT id FROM games WHERE status='pending'").fetchall():
+            if not self.get('alert_'+mid):
+                try:
+                    tg('sendMessage',chat_id=OWNER,text=f'⚠️ Доставка матча {mid} не подтверждена. Проверь тему. Если пост есть — /ack {mid}. Если нет — /recover')
+                    self.put('alert_'+mid,1)
+                except Exception as err: report(err,'pending alert')
+        matches=self.combined()
+        self.put('last_result',int(matches[-1]['date'].timestamp()))
+        log('Newest match %s %s state=%s topic=%s',matches[-1]['id'],matches[-1]['date'],self.status(matches[-1]['id']) or 'new',self.get('topic'))
+        for m in reversed(matches):
+            if max(self.get('start')-6*3600,time.time()-3*86400)<=m['date'].timestamp()<=time.time():
+                # No prior ESPN identity for a pre-upgrade match during a total outage.
+                if (m.get('official') and m['id'].startswith('C') and m['date'].timestamp()<self.get('upgrade19')
+                    and not self.status(m['id']) and self.db.execute("SELECT 1 FROM games WHERE status!='history' AND id NOT LIKE 'C%' AND id NOT IN (SELECT game FROM match_ids)").fetchone()):
+                    log('Unmapped earlier delivery, use /recover for %s',m['id'])
+                    if not self.get('check_'+m['id']):
+                        tg('sendMessage',chat_id=OWNER,text='Chelsea подтвердил результат. Проверь тему перед досылкой через /recover — в старой базе есть несопоставленные матчи.')
+                        self.put('check_'+m['id'],1)
+                    continue
+                try: self.publish(m)
+                except Exception as err:
+                    report(err,'Auto publish '+m['id'])
+                    self.put('fast_until',int(time.time())+300)
+
+    def cadence(self,now):
+        if self.get('urgent_until')>now: return 15
+        starts=[v for v, in self.db.execute('SELECT ts FROM club_calendar WHERE ts BETWEEN ? AND ?',(now-14400,now+600))]
+        starts.append(self.get('espn_start'))
+        delay=600
+        for ts in starts:
+            age=now-ts
+            if not ts or age>14400 or age < -600: continue
+            day=chelsea.key(datetime.fromtimestamp(ts,timezone.utc))
+            row=self.db.execute('SELECT game FROM match_ids WHERE day=?',(day,)).fetchone()
+            if row and self.status(row[0]): continue
+            if age>=85*60: return 15
+            delay=min(delay,60 if age>=0 else 300,max(1,int(85*60-age)))
+        if self.get('fast_until')>now: delay=min(delay,60)
+        return delay
+
+    def poll(self):
+        started=time.monotonic()
+        try:
+            self.tick()
+            self.put('checked',int(time.time()))
+        except Exception as err:
+            report(err,'results cycle')
+            self.put('fast_until',int(time.time())+120)
+        now=time.time()
+        if self.cadence(now)>15 and now>=self.get('fixtures_due'):
+            self.put('fixtures_due',int(now)+600)
+            try:
+                games=fixtures()
+                for game in games:
+                    dt=game.get('date')
+                    if dt and now-14400<=dt.timestamp()<=now+3600:
+                        if not now-14400<=self.get('espn_start')<=now or dt.timestamp()<=now:
+                            self.put('espn_start',int(dt.timestamp()))
+                        break
+                    if game['live'] and not dt: self.put('urgent_until',int(now)+660)
+            except Exception as err: report(err,'fixtures')
+        delay=self.cadence(time.time())
+        self.put('cadence',delay)
+        return max(started+delay,time.monotonic()+1)
+
+    def recovery(self):
+        if self.get('chat')!=CHAT or not self.get('topic'):
+            return tg('sendMessage',chat_id=OWNER,text='Сначала привяжи тему результатов через /topic.')
+        games=self.combined()[-10:][::-1]
+        nonce=secrets.randbits(48)+1
+        self.put('recover_nonce',nonce)
+        self.put('recover_topic',self.get('topic'))
+        self.put('recover_until',int(time.time())+600)
+        lines=[]; buttons=[]
+        for m in games:
+            mid=m['id']
+            status=self.status(mid)
+            title=m['date'].astimezone(chelsea.UK).strftime('%d.%m')+' '+' — '.join(t['displayName'] for t in m['teams'])
+            label={'pending':'доставка неясна','history':'архив','':'нет отметки','confirmed':'подтверждено'}.get(status,'отправлено')
+            src='Chelsea' if m.get('official') else 'ESPN'
+            lines.append(f'{title} · {src} · {mid} · {label}')
+            if status in ('pending','history',''):
+                buttons.append([dict(text='Отправить '+title,callback_data=f'restore:{nonce}:{mid}')])
+        message=f"Тема {self.get('topic')}. Проверь, что поста нет. Нажатие сразу опубликует выбранный результат. Кнопки действуют 10 минут.\n\n"+'\n'.join(lines)
+        extra={'reply_markup':json.dumps({'inline_keyboard':buttons})} if buttons else {}
+        tg('sendMessage',chat_id=OWNER,text=message,**extra)
+
     def bind(self,topic):
         if self.get('topic')!=topic or self.get('chat')!=CHAT:
             try:
-                games=results()
+                games=self.combined()
             except Exception:
-                tg('sendMessage',chat_id=OWNER,text='ESPN не вернул архив. Привязка не изменена, повтори позже.')
+                tg('sendMessage',chat_id=OWNER,text='Источники не вернули архив. Привязка не изменена, повтори позже.')
                 return
             self.db.execute('BEGIN IMMEDIATE')
             try:
@@ -466,6 +661,15 @@ class Bot:
             if cb.get('from',{}).get('id')!=OWNER or cb.get('message',{}).get('chat',{}).get('id')!=OWNER: return
             tg('answerCallbackQuery',callback_query_id=cb['id'])
             data=cb.get('data','')
+            if re.fullmatch(r'restore:[0-9]+:C?[0-9]+',data):
+                _,nonce,mid=data.split(':')
+                if (int(nonce)!=self.get('recover_nonce') or not int(nonce) or self.get('recover_until')<time.time()
+                    or self.get('recover_topic')!=self.get('topic') or self.get('chat')!=CHAT):
+                    return tg('sendMessage',chat_id=OWNER,text='Кнопка устарела. Повтори /recover.')
+                self.put('recover_nonce',0)
+                match=next((m for m in self.combined()[-10:] if m['id']==mid),None)
+                sent=match and self.publish(match,manual=True)
+                return tg('sendMessage',chat_id=OWNER,text='✅ Результат отправлен.' if sent else 'Не отправлено. Проверь статус матча через /recover.')
             if re.fullmatch(r'(bind|cancel):[0-9]+',data):
                 nonce=self.get('nonce')
                 if self.get('proposal_chat')!=CHAT or not nonce or str(nonce)!=data.split(':')[1] or time.time()>self.get('expires'):
@@ -476,10 +680,10 @@ class Bot:
                 else:
                     self.bind(self.get('proposal'))
                 return
-            if re.fullmatch(r'test:\d+',data):
-                m=next((m for m in results() if m['id']==data[5:]),None)
+            if re.fullmatch(r'test:C?\d+',data):
+                m=next((m for m in self.combined() if m['id']==data[5:]),None)
                 if m: preview(m)
-                else: tg('sendMessage',chat_id=OWNER,text='Матч больше не доступен в списке ESPN.')
+                else: tg('sendMessage',chat_id=OWNER,text='Матч больше не доступен в списке результатов.')
             return
         msg=u.get('message',{})
         sender=msg.get('sender_chat') or {}
@@ -515,8 +719,9 @@ class Bot:
             else:
                 self.bind(msg['message_thread_id'])
         elif chat==OWNER:
+            if cmd=='/recover': return self.recovery()
             if cmd=='/test':
-                games=list(reversed(results()))
+                games=list(reversed(self.combined()))
                 if len(args)==1:
                     buttons=[[dict(text=m['date'].strftime('%d.%m')+' '+ ' — '.join(t['displayName'] for t in m['teams']),callback_data='test:'+m['id'])] for m in games[:10]]
                     tg('sendMessage',chat_id=OWNER,text='Выберите завершённый матч. Только личный тест.',reply_markup=json.dumps({'inline_keyboard':buttons}))
@@ -528,18 +733,21 @@ class Bot:
                 games=fixtures()
                 tg('sendMessage',chat_id=OWNER,text='\n\n'.join(map(fixture_text,games[:1 if cmd=='/next' else 5])) or 'Нет доступных предстоящих матчей ESPN.')
             elif cmd=='/preview':
-                m=results()[-1]
+                m=self.combined()[-1]
                 preview(m)
             elif cmd=='/retry' and len(args)==2 and self.status(args[1])=='pending':
-                m=next((m for m in results() if m['id']==args[1]),None)
+                m=next((m for m in self.combined() if m['id']==args[1]),None)
                 if m and self.get('topic') and self.get('chat')==CHAT:
-                    self.db.execute("DELETE FROM games WHERE id=? AND status='pending'",(args[1],))
-                    self.publish(m)
+                    sent=self.publish(m,manual=True)
+                    tg('sendMessage',chat_id=OWNER,text='✅ Отправлено' if sent else 'Матч пока не готов.')
+                else: self.recovery()
             elif cmd in ('/start','/status'):
-                try: upcoming=fixture_text(fixtures()[0])
-                except Exception: upcoming='Расписание пока недоступно'
+                lag=str(self.get('last_lag'))+' с' if self.get('last_delivery') else 'пока нет'
+                upcoming='см. /next'
+                latest=self.get('last_result')
+                last_date=datetime.fromtimestamp(latest,ZoneInfo('Europe/Moscow')).strftime('%d.%m.%Y %H:%M МСК') if latest else 'нет данных'
                 pending=', '.join(x[0] for x in self.db.execute("SELECT id FROM games WHERE status='pending'"))
-                tg('sendMessage',chat_id=OWNER,text=f"BLUECORE | Results 1.7\nГруппа: {CHAT}\n/topic — выбрать тему\nТема: {self.get('topic') or 'не привязана'}\nПроверить вручную: {pending or 'нет'}\n/preview — последняя игра\n/test — архив\n/next — ближайший матч\n/fixtures — расписание\nСледующий: {upcoming}\nПоследняя проверка: {datetime.fromtimestamp(self.get('checked'),ZoneInfo('Europe/London')).isoformat(timespec='minutes') if self.get('checked') else 'ещё не было'}\nВ теме результатов: /bind@{username}")
+                tg('sendMessage',chat_id=OWNER,text=f"BLUECORE | Results 1.10\nИнтервал результатов: {self.cadence(time.time())} с\nОт обнаружения FT до Telegram: {lag}\nИсточник последнего результата: {self.source}\nChelsea: {self.club.state}\nПоследняя игра (начало): {last_date}\n/recover — проверить и дослать матч\nГруппа: {CHAT}\n/topic — выбрать тему\nТема: {self.get('topic') or 'не привязана'}\nПроверить вручную: {pending or 'нет'}\n/preview — последняя игра\n/test — архив\n/next — ближайший матч\n/fixtures — расписание\nСледующий: {upcoming}\nПоследняя проверка: {datetime.fromtimestamp(self.get('checked'),ZoneInfo('Europe/London')).isoformat(timespec='minutes') if self.get('checked') else 'ещё не было'}\nВ теме результатов: /bind@{username}")
             elif cmd=='/ack' and len(args)==2:
                 cur=self.db.execute("UPDATE games SET status='confirmed' WHERE id=? AND status='pending'",(args[1],))
                 tg('sendMessage',chat_id=OWNER,text='Получение подтверждено.' if cur.rowcount else 'Нет такого ожидающего матча.')
@@ -548,9 +756,10 @@ class Bot:
                 self.put('topic',0)
                 tg('sendMessage',chat_id=OWNER,text='Публикации остановлены.')
 
-def report(err):
-    if isinstance(err,Rejected): log('Telegram: %s',str(err).replace(TOKEN or 'TOKEN','***'))
-    else: log('Error: %s',type(err).__name__)
+def report(err,stage='worker'):
+    detail=str(err).replace(TOKEN or 'TOKEN','***')
+    detail=re.sub(r'bot[0-9]+:[A-Za-z0-9_-]+','bot***',detail)
+    log('%s | %s | %s',stage,type(err).__name__,detail[:350])
 
 def run():
     if '--preview' in sys.argv:
@@ -559,27 +768,23 @@ def run():
     if not TOKEN: sys.exit('Set BOT_TOKEN')
     DATA.mkdir(exist_ok=True,parents=True)
     bot=Bot(DATA/'results.sqlite')
+    log('BLUECORE Results 1.10 | topic=%s',bot.get('topic'))
     username=None
     due=0
     while True:
         try:
+
+            if time.monotonic()>=due:
+                due=bot.poll()
             if not username:
                 username=tg('getMe')['username']
                 log('Ready @%s, topic %s',username,bot.get('topic'))
-            if time.monotonic()>=due:
-                delay=90
-                try:
-                    bot.tick()
-                    bot.put('checked',int(time.time()))
-                    fixtures_cache=fixtures()
-                    delay=interval(fixtures_cache,time.time())
-                    # Keep a fast result check after a live game disappears from fixtures.
-                    if bot.get('fast_until')>time.time(): delay=60
-                    if any(m['live'] or m['date'] is not None and -4*3600 <= m['date'].timestamp()-time.time() <= 0 for m in fixtures_cache):
-                        bot.put('fast_until',int(time.time())+1800)
-                except Exception as err: report(err)
-                due=time.monotonic()+delay
-            for u in tg('getUpdates',offset=bot.get('offset'),timeout=20,allowed_updates='["message","callback_query"]'):
+            if time.monotonic()>=due: continue
+            wait=min(20,max(0,int(due-time.monotonic())))
+            if not wait:
+                time.sleep(max(0,due-time.monotonic()))
+                continue
+            for u in tg('getUpdates',offset=bot.get('offset'),timeout=wait,allowed_updates='["message","callback_query"]'):
                 bot.put('offset',u['update_id']+1)
                 try:
                     bot.handle(u,username)
@@ -590,7 +795,7 @@ def run():
                     except Exception: pass
         except Exception as err:
             report(err)
-            time.sleep(15)
+            time.sleep(max(1,min(5,due-time.monotonic())))
 
 if __name__=='__main__':
     run()
