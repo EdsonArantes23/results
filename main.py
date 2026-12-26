@@ -269,12 +269,19 @@ def contrast_badge(image,size):
 def caption(m):
     names=[team['displayName'] for team in m['teams']]
     score=f"{names[0]} {m['score'][0]}–{m['score'][1]} {names[1]}"
-    date=m['date'].astimezone(ZoneInfo('Europe/London')).strftime('%d %b %Y')
-    title=[score, f"🏆 {m['league']} · {m['label']}"]
+    kickoff=m['date'].astimezone(ZoneInfo('Europe/London'))
+    months=('January','February','March','April','May','June',
+            'July','August','September','October','November','December')
+    date=f"{kickoff.day} {months[kickoff.month-1]} {kickoff.year}"
+    title=[m['label'],score]
     if m.get('penalty_score'):
         a,b=m['penalty_score']
         title.append(f"{names[int(a<b)]} win {max(a,b)}–{min(a,b)} on penalties.")
-    title.append(' · '.join(filter(None,[date,m.get('venue')])))
+    title.append(f"🏆 Tournament · {m['league']}")
+    venue=(m.get('venue') or '').strip()
+    if venue:
+        title.append(f"🏟️ Stadium · {venue}")
+    title.append(f"📅 Date · {date}")
     sections=[]
     for i,name in enumerate(names):
         lines=['⚽ '+s for s in events.grouped(m,i)]
@@ -290,7 +297,7 @@ def caption(m):
         return len(text.encode('utf-16-le'))<=2048
     full=format_text(title,sections)
     if fits(full): return full
-    title=[line for line in title if not line.startswith(date)]
+    title=[line for line in title if not line.startswith('🏟️ Stadium · ')]
     full=format_text(title,sections)
     if fits(full): return full
     # Keep whole lines from both teams, with dismissals first if space is tight.
@@ -747,7 +754,7 @@ class Bot:
                 latest=self.get('last_result')
                 last_date=datetime.fromtimestamp(latest,ZoneInfo('Europe/Moscow')).strftime('%d.%m.%Y %H:%M МСК') if latest else 'нет данных'
                 pending=', '.join(x[0] for x in self.db.execute("SELECT id FROM games WHERE status='pending'"))
-                tg('sendMessage',chat_id=OWNER,text=f"BLUECORE | Results 1.10\nИнтервал результатов: {self.cadence(time.time())} с\nОт обнаружения FT до Telegram: {lag}\nИсточник последнего результата: {self.source}\nChelsea: {self.club.state}\nПоследняя игра (начало): {last_date}\n/recover — проверить и дослать матч\nГруппа: {CHAT}\n/topic — выбрать тему\nТема: {self.get('topic') or 'не привязана'}\nПроверить вручную: {pending or 'нет'}\n/preview — последняя игра\n/test — архив\n/next — ближайший матч\n/fixtures — расписание\nСледующий: {upcoming}\nПоследняя проверка: {datetime.fromtimestamp(self.get('checked'),ZoneInfo('Europe/London')).isoformat(timespec='minutes') if self.get('checked') else 'ещё не было'}\nВ теме результатов: /bind@{username}")
+                tg('sendMessage',chat_id=OWNER,text=f"BLUECORE | Results 1.10.1\nИнтервал результатов: {self.cadence(time.time())} с\nОт обнаружения FT до Telegram: {lag}\nИсточник последнего результата: {self.source}\nChelsea: {self.club.state}\nПоследняя игра (начало): {last_date}\n/recover — проверить и дослать матч\nГруппа: {CHAT}\n/topic — выбрать тему\nТема: {self.get('topic') or 'не привязана'}\nПроверить вручную: {pending or 'нет'}\n/preview — последняя игра\n/test — архив\n/next — ближайший матч\n/fixtures — расписание\nСледующий: {upcoming}\nПоследняя проверка: {datetime.fromtimestamp(self.get('checked'),ZoneInfo('Europe/London')).isoformat(timespec='minutes') if self.get('checked') else 'ещё не было'}\nВ теме результатов: /bind@{username}")
             elif cmd=='/ack' and len(args)==2:
                 cur=self.db.execute("UPDATE games SET status='confirmed' WHERE id=? AND status='pending'",(args[1],))
                 tg('sendMessage',chat_id=OWNER,text='Получение подтверждено.' if cur.rowcount else 'Нет такого ожидающего матча.')
@@ -768,7 +775,7 @@ def run():
     if not TOKEN: sys.exit('Set BOT_TOKEN')
     DATA.mkdir(exist_ok=True,parents=True)
     bot=Bot(DATA/'results.sqlite')
-    log('BLUECORE Results 1.10 | topic=%s',bot.get('topic'))
+    log('BLUECORE Results 1.10.1 | topic=%s',bot.get('topic'))
     username=None
     due=0
     while True:
