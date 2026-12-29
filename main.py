@@ -1,7 +1,7 @@
 """BLUECORE | Match Results. Single worker, separate token."""
 import json, secrets
 from concurrent.futures import ThreadPoolExecutor
-import events, chelsea
+import events, chelsea, buffer_x
 import os, io, sqlite3, time, sys, logging, hashlib, re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -446,6 +446,7 @@ class Bot:
         self.db=sqlite3.connect(path,isolation_level=None)
         self.db.execute('CREATE TABLE IF NOT EXISTS state(k TEXT PRIMARY KEY,v TEXT)')
         self.db.execute('CREATE TABLE IF NOT EXISTS games(id TEXT PRIMARY KEY,status TEXT)')
+        self.x=buffer_x.Publisher(self.db,path)
         self.club=chelsea.Source(self.db)
         self.db.execute('CREATE TABLE IF NOT EXISTS match_ids(day TEXT PRIMARY KEY, game TEXT UNIQUE)')
         if not self.get('upgrade19'): self.put('upgrade19',int(time.time()))
@@ -524,6 +525,11 @@ class Bot:
         if previous:
             if not self.db.execute("UPDATE games SET status='pending' WHERE id=? AND status=?",(id,previous)).rowcount: return
         elif not self.db.execute("INSERT OR IGNORE INTO games VALUES (?,'pending')",(id,)).rowcount: return
+        if not manual:
+            try:
+                self.x.enqueue(self.db,m,photo)
+            except Exception as exc:
+                log("X enqueue error %s",type(exc).__name__)
         try:
             msg=tg('sendPhoto',photo,chat_id=CHAT,message_thread_id=self.get('topic'),caption=text)
         except (Rejected,requests.ConnectTimeout):
@@ -726,6 +732,22 @@ class Bot:
             else:
                 self.bind(msg['message_thread_id'])
         elif chat==OWNER:
+            if cmd in ('/xcheck','/xon','/xoff','/xstatus','/xpreview'):
+                try:
+                    if cmd=='/xpreview':
+                        m=details(self.combined()[-1])
+                        if not m.get('ready',True):
+                            raise buffer_x.Problem('Результат пока не подтверждён')
+                        return tg('sendPhoto',card(m),chat_id=OWNER,caption=buffer_x.caption(m))
+                    if cmd=='/xcheck':
+                        buffer_x.channel()
+                        answer='✅ Buffer видит X @BluecoreCFC. Публикаций не было.'
+                    elif cmd=='/xon': answer=self.x.enable(self.db)
+                    elif cmd=='/xoff': answer=self.x.disable(self.db)
+                    else: answer=self.x.status(self.db)
+                except Exception as exc:
+                    answer='⚠️ X • '+buffer_x.reason(exc)
+                return tg('sendMessage',chat_id=OWNER,text=answer)
             if cmd=='/recover': return self.recovery()
             if cmd=='/test':
                 games=list(reversed(self.combined()))
@@ -754,7 +776,7 @@ class Bot:
                 latest=self.get('last_result')
                 last_date=datetime.fromtimestamp(latest,ZoneInfo('Europe/Moscow')).strftime('%d.%m.%Y %H:%M МСК') if latest else 'нет данных'
                 pending=', '.join(x[0] for x in self.db.execute("SELECT id FROM games WHERE status='pending'"))
-                tg('sendMessage',chat_id=OWNER,text=f"BLUECORE | Results 1.10.1\nИнтервал результатов: {self.cadence(time.time())} с\nОт обнаружения FT до Telegram: {lag}\nИсточник последнего результата: {self.source}\nChelsea: {self.club.state}\nПоследняя игра (начало): {last_date}\n/recover — проверить и дослать матч\nГруппа: {CHAT}\n/topic — выбрать тему\nТема: {self.get('topic') or 'не привязана'}\nПроверить вручную: {pending or 'нет'}\n/preview — последняя игра\n/test — архив\n/next — ближайший матч\n/fixtures — расписание\nСледующий: {upcoming}\nПоследняя проверка: {datetime.fromtimestamp(self.get('checked'),ZoneInfo('Europe/London')).isoformat(timespec='minutes') if self.get('checked') else 'ещё не было'}\nВ теме результатов: /bind@{username}")
+                tg('sendMessage',chat_id=OWNER,text=f"BLUECORE | Results 1.11\nX • {self.x.status(self.db)}\n/xcheck /xpreview /xon /xoff /xstatus\nИнтервал результатов: {self.cadence(time.time())} с\nОт обнаружения FT до Telegram: {lag}\nИсточник последнего результата: {self.source}\nChelsea: {self.club.state}\nПоследняя игра (начало): {last_date}\n/recover — проверить и дослать матч\nГруппа: {CHAT}\n/topic — выбрать тему\nТема: {self.get('topic') or 'не привязана'}\nПроверить вручную: {pending or 'нет'}\n/preview — последняя игра\n/test — архив\n/next — ближайший матч\n/fixtures — расписание\nСледующий: {upcoming}\nПоследняя проверка: {datetime.fromtimestamp(self.get('checked'),ZoneInfo('Europe/London')).isoformat(timespec='minutes') if self.get('checked') else 'ещё не было'}\nВ теме результатов: /bind@{username}")
             elif cmd=='/ack' and len(args)==2:
                 cur=self.db.execute("UPDATE games SET status='confirmed' WHERE id=? AND status='pending'",(args[1],))
                 tg('sendMessage',chat_id=OWNER,text='Получение подтверждено.' if cur.rowcount else 'Нет такого ожидающего матча.')
@@ -775,7 +797,8 @@ def run():
     if not TOKEN: sys.exit('Set BOT_TOKEN')
     DATA.mkdir(exist_ok=True,parents=True)
     bot=Bot(DATA/'results.sqlite')
-    log('BLUECORE Results 1.10.1 | topic=%s',bot.get('topic'))
+    bot.x.start(lambda text: tg('sendMessage',chat_id=OWNER,text=text))
+    log('BLUECORE Results 1.11 | topic=%s',bot.get('topic'))
     username=None
     due=0
     while True:
